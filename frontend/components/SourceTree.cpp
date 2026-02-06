@@ -4,6 +4,7 @@
 #include <widgets/OBSBasic.hpp>
 
 #include <QPainter>
+#include <unordered_map>
 
 #include "moc_SourceTree.cpp"
 
@@ -11,6 +12,114 @@ static inline OBSScene GetCurrentScene()
 {
 	OBSBasic *main = OBSBasic::Get();
 	return main->GetCurrentScene();
+}
+
+/* --------------------------------------------------------- */
+/* Lightweight scene order capture/restore for reorder undo  */
+
+static std::string CaptureSceneOrder(obs_scene_t *scene)
+{
+	OBSDataAutoRelease data = obs_data_create();
+	obs_data_set_string(data, "scene_uuid", obs_source_get_uuid(obs_scene_get_source(scene)));
+
+	OBSDataArrayAutoRelease orderArr = obs_data_array_create();
+
+	obs_scene_enum_items(
+		scene,
+		[](obs_scene_t *, obs_sceneitem_t *item, void *param) {
+			auto *arr = static_cast<obs_data_array_t *>(param);
+
+			OBSDataAutoRelease entry = obs_data_create();
+			obs_data_set_int(entry, "id", obs_sceneitem_get_id(item));
+			obs_data_set_int(entry, "group_id", -1);
+			obs_data_array_push_back(arr, entry);
+
+			if (obs_sceneitem_is_group(item)) {
+				int64_t groupId = obs_sceneitem_get_id(item);
+				auto ctx = std::make_pair(arr, groupId);
+				obs_sceneitem_group_enum_items(
+					item,
+					[](obs_scene_t *, obs_sceneitem_t *sub, void *p) {
+						auto *c = static_cast<std::pair<obs_data_array_t *, int64_t> *>(p);
+						OBSDataAutoRelease e = obs_data_create();
+						obs_data_set_int(e, "id", obs_sceneitem_get_id(sub));
+						obs_data_set_int(e, "group_id", c->second);
+						obs_data_array_push_back(c->first, e);
+						return true;
+					},
+					&ctx);
+			}
+
+			return true;
+		},
+		orderArr.Get());
+
+	obs_data_set_array(data, "order", orderArr);
+	return std::string(obs_data_get_json(data));
+}
+
+static void RestoreSceneOrder(const std::string &orderJson)
+{
+	OBSDataAutoRelease data = obs_data_create_from_json(orderJson.c_str());
+	const char *sceneUuid = obs_data_get_string(data, "scene_uuid");
+
+	OBSSourceAutoRelease src = obs_get_source_by_uuid(sceneUuid);
+	if (!src)
+		return;
+	OBSScene scene = obs_scene_from_source(src);
+	if (!scene)
+		return;
+
+	OBSDataArrayAutoRelease order = obs_data_get_array(data, "order");
+	size_t count = obs_data_array_count(order);
+
+	/* Build id -> sceneitem map (scene + group sub-items) */
+	std::unordered_map<int64_t, obs_sceneitem_t *> idMap;
+
+	auto collectItem = [](obs_scene_t *, obs_sceneitem_t *item, void *param) {
+		auto *map = static_cast<std::unordered_map<int64_t, obs_sceneitem_t *> *>(param);
+		(*map)[obs_sceneitem_get_id(item)] = item;
+
+		if (obs_sceneitem_is_group(item)) {
+			obs_sceneitem_group_enum_items(
+				item,
+				[](obs_scene_t *, obs_sceneitem_t *sub, void *p) {
+					auto *m = static_cast<std::unordered_map<int64_t, obs_sceneitem_t *> *>(p);
+					(*m)[obs_sceneitem_get_id(sub)] = sub;
+					return true;
+				},
+				param);
+		}
+		return true;
+	};
+	obs_scene_enum_items(scene, collectItem, &idMap);
+
+	QVector<struct obs_sceneitem_order_info> orderList;
+	orderList.reserve(count);
+
+	for (size_t i = 0; i < count; i++) {
+		OBSDataAutoRelease entry = obs_data_array_item(order, i);
+		int64_t id = obs_data_get_int(entry, "id");
+		int64_t groupId = obs_data_get_int(entry, "group_id");
+
+		auto it = idMap.find(id);
+		if (it == idMap.end())
+			continue;
+
+		obs_sceneitem_t *group = nullptr;
+		if (groupId >= 0) {
+			auto git = idMap.find(groupId);
+			if (git != idMap.end())
+				group = git->second;
+		}
+
+		struct obs_sceneitem_order_info info;
+		info.group = group;
+		info.item = it->second;
+		orderList.append(info);
+	}
+
+	obs_scene_reorder_items2(scene, orderList.data(), orderList.size());
 }
 
 /* moves a scene item index (blame linux distros for using older Qt builds) */
@@ -216,16 +325,9 @@ void SourceTree::dropEvent(QDropEvent *event)
 	}
 
 	/* --------------------------------------- */
-	/* save undo data                          */
-	std::vector<obs_source_t *> sources;
-	for (int i = 0; i < indices.size(); i++) {
-		obs_sceneitem_t *item = items[indices[i].row()];
-		if (obs_sceneitem_get_scene(item) != scene)
-			sources.push_back(obs_scene_get_source(obs_sceneitem_get_scene(item)));
-	}
-	if (dropGroup)
-		sources.push_back(obs_sceneitem_get_source(dropGroup));
-	OBSData undo_data = main->BackupScene(scene, &sources);
+	/* save undo data (lightweight: order only)*/
+
+	std::string undo_order = CaptureSceneOrder(scene);
 
 	/* --------------------------------------- */
 	/* if selection includes base group items, */
@@ -381,16 +483,13 @@ void SourceTree::dropEvent(QDropEvent *event)
 	ignoreReorder = false;
 
 	/* --------------------------------------- */
-	/* save redo data                          */
+	/* save redo data and register undo action */
 
-	OBSData redo_data = main->BackupScene(scene, &sources);
-
-	/* --------------------------------------- */
-	/* add undo/redo action                    */
+	std::string redo_order = CaptureSceneOrder(scene);
 
 	const char *scene_name = obs_source_get_name(scenesource);
 	QString action_name = QTStr("Undo.ReorderSources").arg(scene_name);
-	main->CreateSceneUndoRedoAction(action_name, undo_data, redo_data);
+	main->undo_s.add_action(action_name, RestoreSceneOrder, RestoreSceneOrder, undo_order, redo_order);
 
 	/* --------------------------------------- */
 	/* remove items if dropped in to collapsed */
@@ -405,7 +504,7 @@ void SourceTree::dropEvent(QDropEvent *event)
 	/* --------------------------------------- */
 	/* update widgets and accept event         */
 
-	UpdateWidgets(true);
+	UpdateWidgets(false);
 
 	event->accept();
 	event->setDropAction(Qt::CopyAction);
